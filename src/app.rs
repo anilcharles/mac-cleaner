@@ -1,6 +1,6 @@
 //! App state and selection logic, independent of the UI.
 
-use crate::scanner::{Category, CleanReport, Listing, Risk, SourceInfo};
+use crate::scanner::{Category, CleanReport, Item, Listing, Risk, SourceInfo};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -198,6 +198,49 @@ impl Model {
         }
         self.active = self.cats.iter().position(|c| !c.items.is_empty()).unwrap_or(0);
         self.screen = Screen::Results;
+    }
+
+    /// Swaps in categories listed afresh (under a new limit for Large Files or Old Files); the
+    /// others stay as they are now. Items still listed keep how they were: whether they are
+    /// selected, which folders are open and what was loaded inside them, and the open category.
+    pub fn relist(&mut self, fresh: Vec<Category>) {
+        let mut fresh: HashMap<&str, Category> = fresh.into_iter().map(|c| (c.info.id, c)).collect();
+        let categories: Vec<Category> = self
+            .cats
+            .iter()
+            .map(|c| {
+                fresh.remove(c.info.id).unwrap_or_else(|| Category {
+                    info: c.info,
+                    total: c.total,
+                    items: c.items.iter().filter_map(|p| self.nodes.get(p)).map(as_item).collect(),
+                })
+            })
+            .collect();
+        let before: HashSet<String> = self.cats.iter().flat_map(|c| c.items.iter().cloned()).collect();
+        let selected = std::mem::take(&mut self.selected);
+        let expanded = std::mem::take(&mut self.expanded);
+        let children = std::mem::take(&mut self.children);
+        let nodes = std::mem::take(&mut self.nodes);
+        let (active, cursor) = (self.cats.get(self.active).map(|c| c.info.id), self.cursor.take());
+        self.load_scan(categories);
+
+        // New items keep the scan's default; those listed before keep the user's choice.
+        self.selected.retain(|p| !before.contains(p));
+        // What was loaded inside a folder stays while the folder is still listed.
+        let tops: HashMap<String, String> = nodes.keys().map(|p| (p.clone(), top_of(&nodes, p))).collect();
+        for (path, node) in nodes {
+            let still_listed = self.nodes.get(&tops[&path]).is_some_and(|t| t.parent.is_none() && t.cat == node.cat);
+            if node.parent.is_some() && still_listed {
+                self.nodes.insert(path, node);
+            }
+        }
+        self.selected.extend(selected.into_iter().filter(|p| self.nodes.contains_key(p)));
+        self.expanded = expanded.into_iter().filter(|p| self.nodes.contains_key(p)).collect();
+        self.children = children.into_iter().filter(|(p, _)| self.nodes.contains_key(p)).collect();
+        self.cursor = cursor.filter(|p| self.nodes.contains_key(p));
+        if let Some(ci) = active.and_then(|id| self.cats.iter().position(|c| c.info.id == id)) {
+            self.active = ci;
+        }
     }
 
     pub fn load_children(&mut self, folder: &str, result: Result<Listing, String>) {
@@ -599,6 +642,29 @@ pub fn is_personal(info: &SourceInfo) -> bool {
 /* ---------- Formatting ---------- */
 
 /// What Finder would roughly call this item, judged by its extension.
+/// A listed item as the scan gave it, to take in again.
+fn as_item(n: &Node) -> Item {
+    Item {
+        path: n.path.clone(),
+        name: n.name.clone(),
+        location: n.location.clone().unwrap_or_default(),
+        size: n.size,
+        modified: n.modified,
+        selected: false,
+        note: n.note.clone(),
+        is_dir: n.is_dir,
+    }
+}
+
+/// The top-level item that `path` was loaded inside (or `path` itself).
+fn top_of(nodes: &HashMap<String, Node>, path: &str) -> String {
+    let mut path = path;
+    while let Some(parent) = nodes.get(path).and_then(|n| n.parent.as_deref()) {
+        path = parent;
+    }
+    path.to_string()
+}
+
 pub fn kind(name: &str, is_dir: bool) -> String {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let known = match ext.as_str() {
@@ -851,6 +917,46 @@ mod tests {
         assert_eq!(m.cats[2].items, ["/h/Documents/2021.pdf"], "nothing inside another category's folder");
         assert_eq!(m.nodes["/h/Desktop/copy.mov"].cat, 0);
         assert_eq!(m.personal_found(), 300 + 900 + 7, "nothing is counted twice");
+    }
+
+    #[test]
+    fn a_new_limit_keeps_what_the_user_did() {
+        let info = |id| SourceInfo { id, title: "", description: "", icon: "", risk: Risk::Review };
+        let item = |path: &str, size| crate::scanner::Item {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            location: String::new(),
+            size,
+            modified: None,
+            selected: false,
+            note: None,
+            is_dir: !path.contains('.'),
+        };
+        let cat = |id, items: Vec<crate::scanner::Item>| Category { info: info(id), total: items.iter().map(|i| i.size).sum(), items };
+        let mut m = Model::new(vec![]);
+        m.load_scan(vec![
+            cat("caches", vec![item("/h/Library/Caches/a", 50)]),
+            cat("large-files", vec![item("/h/Movies/Trip", 900), item("/h/Movies/Old", 400)]),
+            cat("old-files", vec![item("/h/Movies/Trip/notes.pdf", 5), item("/h/Documents/2021.pdf", 7)]),
+        ]);
+        m.active = 1;
+        m.selected.clear();
+        m.selected.insert("/h/Movies/Trip".into());
+        m.expanded.insert("/h/Movies/Trip".into());
+        m.load_children("/h/Movies/Trip", Ok(Listing { entries: vec![], hidden: 0 }));
+        m.ignore("/h/Library/Caches/a"); // hidden for good: must not come back
+
+        // A higher size limit: Old is no longer large, so the old file inside Trip shows up.
+        m.relist(vec![
+            cat("large-files", vec![item("/h/Movies/Trip", 900)]),
+            cat("old-files", vec![item("/h/Movies/Old", 400), item("/h/Documents/2021.pdf", 7)]),
+        ]);
+        assert!(m.cats[0].items.is_empty(), "other categories stay as they were");
+        assert_eq!(m.cats[1].items, ["/h/Movies/Trip"]);
+        assert_eq!(m.cats[2].items, ["/h/Movies/Old", "/h/Documents/2021.pdf"]);
+        assert_eq!(m.active, 1, "the open category stays open");
+        assert!(m.selected.contains("/h/Movies/Trip") && m.selected.len() == 1, "selection is kept");
+        assert!(m.expanded.contains("/h/Movies/Trip") && m.children.contains_key("/h/Movies/Trip"));
     }
 
     #[test]
