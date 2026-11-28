@@ -1,14 +1,18 @@
 //! Files in the user's own folders that haven't been opened or changed for a long time.
 //!
-//! A file's last use is the latest of its access time, its modification time, and the dates
-//! Spotlight keeps of when it was last opened through Finder or an app and when it was added to its
-//! folder (see `spotlight`). The access time alone isn't enough: macOS moves it forward only on the
-//! first read after a change, so a file opened often but never edited keeps an old one.
-//! Files of at least `MIN_SIZE` not used for `min_days()` are offered.
-//! Each offered file is remembered as it was at the scan: before it is moved it must still be the
+//! A file's last use is the later of when it was last changed and when Spotlight says it was last
+//! opened through Finder or an app (see `spotlight`). The access time is used only for files
+//! Spotlight has no such date for, together with when the file was added to its folder: anything
+//! that reads files in bulk (backups, indexing, virus scans, our own duplicate check) moves the
+//! access time forward, and copying files to a new Mac resets the date added, so trusting either
+//! would make years-old files look recently used.
+//! The scan looks for files of at least `MIN_SIZE` unused for the shortest of `DAYS_CHOICES`
+//! and keeps them; those unused for `min_days()` are offered, so changing the setting only
+//! filters what the scan found. Each file is remembered as it was at the scan: before it is moved it must still be the
 //! same ordinary file with the same contents. Looking at it in between (Quick Look, say) doesn't
 //! take it off the list, but editing or replacing it does.
 
+use crate::spotlight::Dates;
 use crate::scanner::{build_kind, inside_build_folder, is_listed_installer, is_symlink, skip_for_large_files, tilde, ScanCtl};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -40,17 +44,35 @@ const DAY_MS: u64 = 86_400_000;
 /// What identifies a file as the one the scan offered: device, inode, size and modification time.
 type Stamp = (u64, u64, u64, i64, i64);
 
-/// Files offered by the last scan, as they were then.
-static OFFERED: Mutex<Option<HashMap<PathBuf, Stamp>>> = Mutex::new(None);
+/// A file the last scan found unused for at least the shortest choice, as it was then.
+struct Found {
+    name: String,
+    /// When it was last used, in milliseconds since the Unix epoch.
+    used: u64,
+    stamp: Stamp,
+}
+
+/// Files the last scan found.
+static FOUND: Mutex<Option<HashMap<PathBuf, Found>>> = Mutex::new(None);
 
 fn stamp(m: &fs::Metadata) -> Stamp {
     (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())
 }
 
+fn ms(secs: i64, nanos: i64) -> u64 {
+    secs.max(0) as u64 * 1000 + nanos.max(0) as u64 / 1_000_000
+}
+
 /// When a file was last opened or changed, in milliseconds since the Unix epoch.
-fn last_used_ms(m: &fs::Metadata) -> u64 {
-    let ms = |secs: i64, nanos: i64| secs.max(0) as u64 * 1000 + nanos.max(0) as u64 / 1_000_000;
-    ms(m.atime(), m.atime_nsec()).max(ms(m.mtime(), m.mtime_nsec()))
+fn last_used_ms(m: &fs::Metadata, spotlight: Dates) -> u64 {
+    last_used(ms(m.mtime(), m.mtime_nsec()), ms(m.atime(), m.atime_nsec()), spotlight)
+}
+
+fn last_used(changed: u64, accessed: u64, spotlight: Dates) -> u64 {
+    match spotlight.last_used {
+        Some(opened) => changed.max(opened),
+        None => changed.max(accessed).max(spotlight.added.unwrap_or(0)),
+    }
 }
 
 fn now_ms() -> u64 {
@@ -68,13 +90,36 @@ pub fn span(days: u64) -> String {
     }
 }
 
-/// Old files under `home`: (path, name, location). Also remembers them for `is_offered`.
+/// Scans `home` for old files and lists them: (path, name, location).
 pub fn old_file_items(home: &Path, ctl: &ScanCtl) -> Vec<(PathBuf, String, Option<String>)> {
+    scan(home, ctl);
+    listed(home)
+}
+
+/// The files the last scan found that have gone unused for `min_days()`, still where they were.
+pub fn listed(home: &Path) -> Vec<(PathBuf, String, Option<String>)> {
     let now = now_ms();
     let cutoff = now.saturating_sub(min_days() * DAY_MS);
+    let found = FOUND.lock().unwrap();
+    let Some(found) = found.as_ref() else { return vec![] };
+    found
+        .iter()
+        .filter(|(path, f)| f.used <= cutoff && fs::symlink_metadata(path).is_ok())
+        .map(|(path, f)| {
+            let place = tilde(path.parent().unwrap_or(path), home);
+            let location = format!("Unused for {} · {place}", span((now - f.used) / DAY_MS));
+            (path.clone(), f.name.clone(), Some(location))
+        })
+        .collect()
+}
+
+/// Looks for files unused for the shortest choice and remembers them for `listed` and
+/// `is_offered`. A cancelled scan keeps what the last one found.
+fn scan(home: &Path, ctl: &ScanCtl) {
+    let shortest = DAYS_CHOICES.iter().copied().chain([min_days()]).min().unwrap_or(0);
+    let cutoff = now_ms().saturating_sub(shortest * DAY_MS);
     let mut seen = HashSet::new();
-    let mut offered = HashMap::new();
-    let mut out = vec![];
+    let mut found = HashMap::new();
     let walk = WalkDir::new(home).follow_links(false).into_iter().filter_entry(|e| {
         e.depth() == 0
             || !e.file_type().is_dir()
@@ -82,7 +127,7 @@ pub fn old_file_items(home: &Path, ctl: &ScanCtl) -> Vec<(PathBuf, String, Optio
     });
     for entry in walk {
         if ctl.cancelled() {
-            return vec![];
+            return; // the results on screen are still those of the last full scan
         }
         ctl.tick();
         let Ok(e) = entry else { continue };
@@ -91,28 +136,26 @@ pub fn old_file_items(home: &Path, ctl: &ScanCtl) -> Vec<(PathBuf, String, Optio
             continue;
         }
         let Ok(m) = e.metadata() else { continue };
-        let used = last_used_ms(&m);
         // Hard links are one file with two names: removing one frees nothing.
-        if m.blocks() * 512 < MIN_SIZE || used > cutoff || !seen.insert((m.dev(), m.ino())) {
+        if m.blocks() * 512 < MIN_SIZE || ms(m.mtime(), m.mtime_nsec()) > cutoff || !seen.insert((m.dev(), m.ino())) {
             continue;
         }
-        // Asked only now, for the few files the file system's dates call old: it's a lookup each.
-        let used = used.max(crate::spotlight::last_activity_ms(e.path()).unwrap_or(0));
+        // Asked only now, for the files not changed lately: it's a lookup each.
+        let used = last_used_ms(&m, crate::spotlight::dates(e.path()));
         if used > cutoff {
             continue;
         }
-        let place = tilde(e.path().parent().unwrap_or(e.path()), home);
-        let location = format!("Unused for {} · {place}", span((now - used) / DAY_MS));
-        offered.insert(e.path().to_path_buf(), stamp(&m));
-        out.push((e.path().to_path_buf(), name, Some(location)));
+        found.insert(e.path().to_path_buf(), Found { name, used, stamp: stamp(&m) });
     }
-    *OFFERED.lock().unwrap() = Some(offered);
-    out
+    *FOUND.lock().unwrap() = Some(found);
 }
 
-/// True when `path` is a file the last scan offered, still unchanged, in the scanned areas.
+/// True when `path` is a file the last scan found, unused for `min_days()`, still unchanged, in
+/// the scanned areas.
 pub fn is_offered(path: &Path, home: &Path) -> bool {
-    let Some(then) = OFFERED.lock().unwrap().as_ref().and_then(|o| o.get(path).copied()) else { return false };
+    let cutoff = now_ms().saturating_sub(min_days() * DAY_MS);
+    let then = FOUND.lock().unwrap().as_ref().and_then(|f| f.get(path).filter(|f| f.used <= cutoff).map(|f| f.stamp));
+    let Some(then) = then else { return false };
     let Ok(rel) = path.strip_prefix(home) else { return false };
     let names: Vec<String> = rel.iter().map(|n| n.to_string_lossy().into_owned()).collect();
     let Some((_, folders)) = names.split_last() else { return false };
@@ -180,12 +223,39 @@ mod tests {
         fs::write(&old, b"new contents").unwrap();
         assert!(!is_offered(&old, &home));
 
-        set_min_days(1095);
         fs::write(&old, &big).unwrap();
         set_times(&old, 800, 900);
-        assert!(old_file_items(&home, &ScanCtl::default()).is_empty(), "the age setting is honoured");
+        let recent = home.join("Documents/eight-months.pdf");
+        fs::write(&recent, &big).unwrap();
+        set_times(&recent, 240, 240);
+        let names = |items: Vec<(PathBuf, String, Option<String>)>| {
+            let mut n: Vec<String> = items.into_iter().map(|(_, name, _)| name).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(old_file_items(&home, &ScanCtl::default())), ["2021.pdf"]);
+        // The scan kept everything unused for 6 months, so other choices need no new scan.
+        set_min_days(182);
+        assert_eq!(names(listed(&home)), ["2021.pdf", "eight-months.pdf"]);
+        assert!(is_offered(&recent, &home));
+        set_min_days(1095);
+        assert!(listed(&home).is_empty(), "the age setting is honoured");
+        assert!(!is_offered(&old, &home), "nor offered for cleaning once the setting rules it out");
         set_min_days(365);
+        fs::remove_file(&old).unwrap();
+        assert!(listed(&home).is_empty(), "a file gone since the scan isn't listed");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bulk_reads_and_migrations_dont_make_files_look_used() {
+        let (opened, changed, read, added) = (100, 50, 900, 800);
+        let known = Dates { last_used: Some(opened), added: Some(added) };
+        assert_eq!(last_used(changed, read, known), opened, "Spotlight's last opened wins over the read date");
+        assert_eq!(last_used(950, read, known), 950, "a later change still counts");
+        let unknown = Dates { last_used: None, added: Some(added) };
+        assert_eq!(last_used(changed, read, unknown), read);
+        assert_eq!(last_used(changed, 10, unknown), added, "a fresh download with an old date isn't old");
     }
 
     #[test]

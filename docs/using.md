@@ -58,7 +58,7 @@ Every picture is the same window at 100% zoom. The whole interface can also be s
 
 ## Working with the results
 
-- **Search and filters.** Type to search the open category (name, location or kind), or press ⌘F. The age menu keeps only items not modified for 30 days, 6 months or a year. In Large Files & Folders, a size menu sets the smallest file listed and scans again. In Old Files, the age menu is replaced by an **Unused for** menu (6 months, 1 year, 2 years or 3 years) that scans again. Select All and Deselect All act on what the filter shows.
+- **Search and filters.** Type to search the open category (name, location or kind), or press ⌘F. The age menu keeps only items not modified for 30 days, 6 months or a year. In Large Files & Folders, a size menu sets the smallest file listed. In Old Files, the age menu is replaced by an **Unused for** menu (6 months, 1 year, 2 years or 3 years). Both apply at once to what the scan found, without scanning again, and stay in place when the list is empty. Select All and Deselect All act on what the filter shows.
 - **Keyboard.** Any letter starts a search; ↑/↓ move, Space ticks the row, →/← open and close a folder, ⌘1…⌘9 switch category, ⌘A / ⇧⌘A select and deselect, ⌘R scans again, ⌘Y is Quick Look, Return opens the review dialog (it never confirms the move itself), Esc closes or clears. ⌘+ / ⌘− / ⌘0 change the zoom, ⌘W closes the window, ⌘M minimizes it and ⌘Q quits.
 - **Columns.** Name, Kind, Modified and Size; click a heading to sort. The Kind column is dropped when the window is too narrow for it.
 - **Right-click a row** for Show in Finder, Quick Look, Copy Path, Open Folder and Always Ignore. Ignored items stay out of every later scan until you press Show Again at the bottom of the sidebar.

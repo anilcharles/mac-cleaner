@@ -34,7 +34,8 @@ enum Layout {
     /// The root folder itself is one item, shown with this label.
     Whole(&'static str),
     /// Every file of at least `large_file_min()` bytes under the root (the home folder),
-    /// outside the areas `skip_for_large_files` rules out.
+    /// outside the areas `skip_for_large_files` rules out. The scan keeps every file of the
+    /// smallest size choice, so a new limit is applied without scanning again.
     LargeFiles,
     /// Build output and dependency folders of code projects under the root (the home folder).
     BuildFolders,
@@ -64,6 +65,9 @@ pub fn large_file_min() -> u64 {
 pub fn set_large_file_min(bytes: u64) {
     LARGE_FILE_MIN.store(bytes, Ordering::Relaxed);
 }
+
+/// Files the last scan found of at least the smallest size choice: (path, name, bytes on disk).
+static LARGE_FOUND: Mutex<Vec<(PathBuf, String, u64)>> = Mutex::new(Vec::new());
 
 /// Folders inside a code project that its tools rebuild or download again:
 /// (folder name, file that must sit next to it, what to call it).
@@ -126,7 +130,7 @@ struct Source {
     pub roots: Vec<Root>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceInfo {
     pub id: &'static str,
@@ -172,7 +176,7 @@ pub struct Listing {
 /// Largest entries shown when a folder is expanded.
 const MAX_ENTRIES: usize = 500;
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Category {
     #[serde(flatten)]
@@ -461,7 +465,9 @@ pub(crate) fn has_extension(path: &Path, exts: &[&str]) -> bool {
 /// (path, display name, location text when it differs from the parent folder)
 type Candidate = (PathBuf, String, Option<String>);
 
-fn candidates(root: &Root, home: &Path, ctl: &ScanCtl) -> Vec<Candidate> {
+/// With `reuse`, Large Files and Old Files are listed from what the last scan found, under the
+/// current limits, instead of being scanned again.
+fn candidates(root: &Root, home: &Path, ctl: &ScanCtl, reuse: bool) -> Vec<Candidate> {
     // A linked root would list (and later move) whatever the link points at.
     if reached_through_symlink(&root.path, home) {
         return vec![];
@@ -474,10 +480,29 @@ fn candidates(root: &Root, home: &Path, ctl: &ScanCtl) -> Vec<Candidate> {
                 vec![]
             }
         }
-        Layout::LargeFiles => large_file_items(&root.path, large_file_min(), ctl),
+        Layout::LargeFiles => {
+            if !reuse {
+                let smallest = crate::settings::LARGE_MIN_CHOICES.iter().copied().chain([large_file_min()]).min().unwrap_or(0);
+                let found = large_files(&root.path, smallest, ctl);
+                // A cancelled scan keeps what the last one found: its results are still on screen.
+                if !ctl.cancelled() {
+                    *LARGE_FOUND.lock().unwrap() = found;
+                }
+            }
+            let min = large_file_min();
+            let files = LARGE_FOUND
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _, size)| *size >= min && fs::symlink_metadata(path).is_ok())
+                .map(|(path, name, _)| (path.clone(), name.clone()))
+                .collect();
+            group_large_files(files, &root.path)
+        }
         Layout::Apps => crate::apps::app_items(&root.path, home),
         Layout::Leftovers => crate::apps::leftover_items(&root.path, home),
         Layout::Duplicates => crate::duplicates::duplicate_items(&root.path, ctl),
+        Layout::OldFiles if reuse => crate::old_files::listed(&root.path),
         Layout::OldFiles => crate::old_files::old_file_items(&root.path, ctl),
         Layout::Backups => {
             let Ok(entries) = fs::read_dir(&root.path) else { return vec![] };
@@ -531,12 +556,12 @@ fn candidates(root: &Root, home: &Path, ctl: &ScanCtl) -> Vec<Candidate> {
     }
 }
 
-fn scan_source(source: &Source, home: &Path, ignored: &HashSet<String>, ctl: &ScanCtl) -> Category {
+fn scan_source(source: &Source, home: &Path, ignored: &HashSet<String>, ctl: &ScanCtl, reuse: bool) -> Category {
     const OWN_ID: &str = "com.maccleaner.desktop";
     let mut items: Vec<Item> = source
         .roots
         .iter()
-        .flat_map(|root| candidates(root, home, ctl))
+        .flat_map(|root| candidates(root, home, ctl, reuse))
         .collect::<Vec<_>>()
         .into_par_iter()
         .filter(|(path, name, _)| name != OWN_ID && !ignored.contains(path.to_string_lossy().as_ref()))
@@ -590,11 +615,20 @@ pub fn scan_all(ignored: &HashSet<String>, ctl: &ScanCtl) -> Vec<Category> {
     sources(&home)
         .par_iter()
         .map(|s| {
-            let category = scan_source(s, &home, ignored, ctl);
+            let category = scan_source(s, &home, ignored, ctl, false);
             ctl.finished.lock().unwrap().push(s.id);
             category
         })
         .collect()
+}
+
+/// Lists Large Files or Old Files again under the current limit, from what the last scan found:
+/// only the folders that hold the files are measured again. `None` for any other category.
+pub fn relist(id: &str, ignored: &HashSet<String>) -> Option<Category> {
+    let home = home_dir();
+    let source = sources(&home).into_iter().find(|s| s.id == id)?;
+    let reusable = source.roots.iter().all(|r| matches!(r.layout, Layout::LargeFiles | Layout::OldFiles));
+    reusable.then(|| scan_source(&source, &home, ignored, &ScanCtl::default(), true))
 }
 
 /// Storage of the volume that holds the home folder.
@@ -824,9 +858,13 @@ pub(crate) fn is_listed_installer(path: &Path, home: &Path) -> bool {
 /// Folders that sit side by side and are parts of one thing (the numbered chapters of a
 /// course, the seasons of a show) are offered as the one folder holding them, and never
 /// further up than that. Unrelated neighbours, like the downloads in a film folder, stay apart.
+#[cfg(test)]
 fn large_file_items(home: &Path, min_size: u64, ctl: &ScanCtl) -> Vec<Candidate> {
-    let files = large_files(home, min_size, ctl);
+    let files = large_files(home, min_size, ctl).into_iter().map(|(path, name, _)| (path, name)).collect();
+    group_large_files(files, home)
+}
 
+fn group_large_files(files: Vec<(PathBuf, String)>, home: &Path) -> Vec<Candidate> {
     // Folders that directly contain a large file.
     let folders = outermost(files.iter().filter_map(|(p, _)| group_folder(p, home)).collect());
     // One step up: two or more of them in the same folder become that folder, when their
@@ -942,7 +980,8 @@ fn is_large_file_folder(dir: &Path, home: &Path, min_size: u64) -> bool {
             .unwrap_or(false)
 }
 
-fn large_files(home: &Path, min_size: u64, ctl: &ScanCtl) -> Vec<(PathBuf, String)> {
+/// Files of at least `min_size` bytes on disk: (path, name, bytes on disk).
+fn large_files(home: &Path, min_size: u64, ctl: &ScanCtl) -> Vec<(PathBuf, String, u64)> {
     WalkDir::new(home)
         .follow_links(false)
         .into_iter()
@@ -957,9 +996,11 @@ fn large_files(home: &Path, min_size: u64, ctl: &ScanCtl) -> Vec<(PathBuf, Strin
         })
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
-        .filter(|e| e.metadata().map(|m| m.blocks() * 512 >= min_size).unwrap_or(false))
         .filter(|e| !is_listed_installer(e.path(), home))
-        .map(|e| (e.path().to_path_buf(), e.file_name().to_string_lossy().into_owned()))
+        .filter_map(|e| {
+            let size = e.metadata().ok()?.blocks() * 512;
+            (size >= min_size).then(|| (e.path().to_path_buf(), e.file_name().to_string_lossy().into_owned(), size))
+        })
         .collect()
 }
 
@@ -1246,7 +1287,7 @@ mod tests {
             .flat_map(|s| &s.roots)
             // The Applications roots are the real /Applications, outside this test's home.
             .filter(|r| r.path.starts_with(&home))
-            .flat_map(|r| candidates(r, &home, &ScanCtl::default()))
+            .flat_map(|r| candidates(r, &home, &ScanCtl::default(), false))
             .map(|(p, _, _)| p.strip_prefix(&home).unwrap().to_path_buf())
             .collect();
         let checks = (
@@ -1345,6 +1386,37 @@ mod tests {
         assert!(results.7, "installers deeper in Downloads are ordinary large files");
         assert!(!results.8, "paths through a symlinked folder are refused");
         assert!(!results.9, "folders are not large files");
+    }
+
+    #[test]
+    fn a_new_size_limit_is_applied_to_what_the_scan_found() {
+        let home = std::env::temp_dir().join(format!("mac-cleaner-relist-{}", std::process::id()));
+        let mut found = vec![];
+        for (rel, size) in [("Downloads/Course/1 Intro/a.mp4", 600), ("Downloads/Course/2 Basics/b.mp4", 60), ("Downloads/big.iso", 2000), ("Documents/gone.bin", 900)] {
+            let p = home.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            if !rel.contains("gone") {
+                fs::write(&p, b"x").unwrap();
+            }
+            found.push((p, rel.rsplit('/').next().unwrap().to_string(), size * 1_000_000));
+        }
+        *LARGE_FOUND.lock().unwrap() = found;
+        let root = Root { path: home.clone(), layout: Layout::LargeFiles };
+        let listed = |min| {
+            set_large_file_min(min);
+            let mut l: Vec<String> = candidates(&root, &home, &ScanCtl::default(), true)
+                .into_iter()
+                .map(|(p, _, _)| p.strip_prefix(&home).unwrap().display().to_string())
+                .collect();
+            l.sort();
+            l
+        };
+        assert_eq!(listed(50_000_000), ["Downloads/Course", "Downloads/big.iso"], "both chapters: the course folder");
+        assert_eq!(listed(500_000_000), ["Downloads/Course/1 Intro", "Downloads/big.iso"], "regrouped for the new limit");
+        assert_eq!(listed(1_000_000_000), ["Downloads/big.iso"], "and a file gone since the scan isn't listed");
+        set_large_file_min(100_000_000);
+        *LARGE_FOUND.lock().unwrap() = vec![];
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

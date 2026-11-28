@@ -237,6 +237,35 @@ impl CleanerApp {
         .detach();
     }
 
+    /// Lists Large Files and Old Files again under a new limit, from what the last scan found,
+    /// without scanning. Both go together: Old Files leaves out what a Large Files folder holds.
+    fn relist(&mut self, cx: &mut Context<Self>) {
+        #[cfg(debug_assertions)]
+        if self.sample {
+            return cx.notify();
+        }
+        if self.m.screen != Screen::Results {
+            return cx.notify(); // a scan that is running, or the next one, uses the new limit
+        }
+        let ignored: HashSet<String> = self.settings.ignored.iter().cloned().collect();
+        let scan = self.scan.clone();
+        cx.spawn(async move |this, cx| {
+            let fresh = cx
+                .background_executor()
+                .spawn(async move { ["large-files", "old-files"].iter().filter_map(|id| scanner::relist(id, &ignored)).collect::<Vec<_>>() })
+                .await;
+            this.update(cx, |this, cx| {
+                // A scan started since then will list them itself.
+                if Arc::ptr_eq(&this.scan, &scan) && this.m.screen == Screen::Results {
+                    this.m.relist(fresh);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
         self.scan.cancel.store(true, Ordering::Relaxed);
         self.m.screen = if self.m.cats.is_empty() { Screen::Welcome } else { Screen::Results };
@@ -435,9 +464,7 @@ impl CleanerApp {
                     self.settings.large_min = bytes;
                     self.settings.save();
                     scanner::set_large_file_min(bytes);
-                    self.start_scan(cx);
-                    // The old list no longer matches the new limit.
-                    self.m.clear_results();
+                    self.relist(cx);
                 }
             }
             Cmd::OldDays(days) => {
@@ -445,8 +472,7 @@ impl CleanerApp {
                     self.settings.old_days = days;
                     self.settings.save();
                     crate::old_files::set_min_days(days);
-                    self.start_scan(cx);
-                    self.m.clear_results();
+                    self.relist(cx);
                 }
             }
         }
@@ -771,6 +797,8 @@ impl CleanerApp {
         if sample {
             // In-memory only (settings are frozen): nothing about this Mac appears in the pictures.
             self.settings.large_min = 100_000_000;
+            self.settings.old_days = 365;
+            crate::old_files::set_min_days(365);
             self.settings.ignored.clear();
             self.settings.last_scan = None;
             self.settings.freed_total = 0;
@@ -1484,7 +1512,9 @@ impl CleanerApp {
             .pt(TITLEBAR)
             .px(pt(24.))
             .child(header)
-            .when(!empty, |el| el.child(self.filter_bar(id, shown, actions, t, cx)))
+            // Old Files and Large Files keep their limit menus when empty: a stricter choice can
+            // leave nothing to list, and the menu is the only way to loosen it again.
+            .when(!empty || matches!(id, "old-files" | "large-files"), |el| el.child(self.filter_bar(id, shown, actions, t, cx)))
             .child(
                 div()
                     .flex_1()
